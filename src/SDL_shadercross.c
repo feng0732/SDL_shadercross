@@ -318,6 +318,28 @@ extern HRESULT DxcCreateInstance(REFCLSID rclsid, REFIID riid, LPVOID *ppv);
 
 #endif /* SDL_SHADERCROSS_DXC */
 
+/* Count the defines in a NULL-terminated define array,
+ * failing if there are more defines than we can represent. */
+static bool SDL_ShaderCross_INTERNAL_CountDefines(
+    const SDL_ShaderCross_HLSL_Define *defines,
+    Uint32 *numDefines)
+{
+    Uint32 count = 0;
+
+    if (defines != NULL) {
+        while (defines[count].name != NULL) {
+            count += 1;
+            if (count > MAX_DEFINES) {
+                SDL_SetError("Too many defines, the maximum is %d", MAX_DEFINES);
+                return false;
+            }
+        }
+    }
+
+    *numDefines = count;
+    return true;
+}
+
 static void *SDL_ShaderCross_INTERNAL_CompileUsingDXC(
     const SDL_ShaderCross_HLSL_Info *info,
     bool spirv,
@@ -334,7 +356,7 @@ static void *SDL_ShaderCross_INTERNAL_CompileUsingDXC(
     wchar_t *includeDirUtf16 = NULL;
     wchar_t *nameUtf16 = NULL;
     wchar_t **defineStringsUtf16 = NULL;
-    size_t numDefineStrings = 0;
+    Uint32 numDefineStrings = 0;
     HRESULT ret;
 
     /* Non-static DxcInstance, since the functions we call on it are not thread-safe */
@@ -379,22 +401,33 @@ static void *SDL_ShaderCross_INTERNAL_CompileUsingDXC(
         return NULL;
     }
 
-    if (info->defines != NULL) {
-        for (Uint32 i = 0; i < MAX_DEFINES; i += 1) {
-            if (info->defines[i].name == NULL) {
-                break;
-            }
-            numDefineStrings += 1;
-        }
+    if (!SDL_ShaderCross_INTERNAL_CountDefines(info->defines, &numDefineStrings)) {
+        dxcInstance->lpVtbl->Release(dxcInstance);
+        utils->lpVtbl->Release(utils);
+        SDL_free(entryPointUtf16);
+        return NULL;
     }
 
     char defineString[MAX_DEFINE_STRING_LENGTH];
     defineStringsUtf16 = SDL_malloc(sizeof(LPCWSTR) * numDefineStrings);
     for (Uint32 i = 0; i < numDefineStrings; i += 1) {
+        int defineStringLength;
         if (info->defines[i].value == NULL) {
-            SDL_snprintf(defineString, MAX_DEFINE_STRING_LENGTH, "-D%s=%s", info->defines[i].name, "1");
+            defineStringLength = SDL_snprintf(defineString, MAX_DEFINE_STRING_LENGTH, "-D%s=%s", info->defines[i].name, "1");
         } else {
-            SDL_snprintf(defineString, MAX_DEFINE_STRING_LENGTH, "-D%s=%s", info->defines[i].name, info->defines[i].value);
+            defineStringLength = SDL_snprintf(defineString, MAX_DEFINE_STRING_LENGTH, "-D%s=%s", info->defines[i].name, info->defines[i].value);
+        }
+
+        if (defineStringLength < 0 || defineStringLength >= MAX_DEFINE_STRING_LENGTH) {
+            SDL_SetError("Define \"%s\" is too long to be represented", info->defines[i].name);
+            dxcInstance->lpVtbl->Release(dxcInstance);
+            utils->lpVtbl->Release(utils);
+            SDL_free(entryPointUtf16);
+            for (Uint32 j = 0; j < i; j += 1) {
+                SDL_free(defineStringsUtf16[j]);
+            }
+            SDL_free(defineStringsUtf16);
+            return NULL;
         }
 
         defineStringsUtf16[i] = (wchar_t *)SDL_iconv_string("WCHAR_T", "UTF-8", defineString, MAX_DEFINE_STRING_LENGTH);
@@ -422,6 +455,7 @@ static void *SDL_ShaderCross_INTERNAL_CompileUsingDXC(
             for (Uint32 i = 0; i < numDefineStrings; i += 1) {
                 SDL_free(defineStringsUtf16[i]);
             }
+            SDL_free(defineStringsUtf16);
             return NULL;
         }
         args[argCount++] = (LPCWSTR)L"-I";
@@ -644,7 +678,11 @@ void *SDL_ShaderCross_CompileSPIRVFromHLSL(
 /* DXBC via FXC */
 
 /* d3dcompiler Type Definitions */
-typedef void D3D_SHADER_MACRO; /* hack, unused */
+typedef struct D3D_SHADER_MACRO
+{
+    LPCSTR Name;
+    LPCSTR Definition;
+} D3D_SHADER_MACRO;
 typedef void ID3DInclude;      /* hack, unused */
 
 /* Dynamic Library / Linking */
@@ -723,27 +761,47 @@ typedef HRESULT(__stdcall *pfn_D3DCompile)(
 
 static pfn_D3DCompile SDL_D3DCompile = NULL;
 
-// FIXME: includes and defines
+// FIXME: includes
 static ID3DBlob *SDL_ShaderCross_INTERNAL_CompileDXBC(
     const char *hlslSource,
     const char *entrypoint,
     const char *shaderProfile,
+    const SDL_ShaderCross_HLSL_Define *defines,
     bool enableDebug)
 {
     ID3DBlob *blob;
     ID3DBlob *errorBlob;
     HRESULT ret;
+    D3D_SHADER_MACRO *shaderMacros = NULL;
+    Uint32 numDefines = 0;
 
     if (SDL_D3DCompile == NULL) {
         SDL_SetError("%s", "Could not load D3DCompile!");
         return NULL;
     }
 
+    if (!SDL_ShaderCross_INTERNAL_CountDefines(defines, &numDefines)) {
+        return NULL;
+    }
+
+    if (numDefines > 0) {
+        shaderMacros = SDL_malloc(sizeof(D3D_SHADER_MACRO) * (numDefines + 1));
+        if (shaderMacros == NULL) {
+            return NULL;
+        }
+        for (Uint32 i = 0; i < numDefines; i += 1) {
+            shaderMacros[i].Name = defines[i].name;
+            shaderMacros[i].Definition = defines[i].value; // a NULL definition is treated as 1
+        }
+        shaderMacros[numDefines].Name = NULL;
+        shaderMacros[numDefines].Definition = NULL;
+    }
+
     ret = SDL_D3DCompile(
         hlslSource,
         SDL_strlen(hlslSource),
         NULL,
-        NULL,
+        shaderMacros,
         NULL,
         entrypoint,
         shaderProfile,
@@ -751,6 +809,8 @@ static ID3DBlob *SDL_ShaderCross_INTERNAL_CompileDXBC(
         0,
         &blob,
         &errorBlob);
+
+    SDL_free(shaderMacros);
 
     if (ret < 0) {
         if (errorBlob != NULL) {
@@ -813,6 +873,7 @@ void *SDL_ShaderCross_INTERNAL_CompileDXBCFromHLSL(
         transpiledSource != NULL ? transpiledSource : info->source,
         info->entrypoint,
         shaderProfile,
+        info->defines,
         SDL_GetBooleanProperty(info->props, SDL_SHADERCROSS_PROP_SHADER_DEBUG_ENABLE_BOOLEAN, false));
 
     if (blob == NULL) {

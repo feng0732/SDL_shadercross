@@ -92,6 +92,25 @@ static int SDLCALL shadercross_CompileHLSL_to_XXX(void *args)
         SDLTest_AssertCheck(shader_size == 0, "Size of shader returned by %s should be == 0", cases[i].funcname);
         SDL_free(shader);
         SDL_ClearError();
+
+        SDLTest_AssertPass("Break a HLSL vertex shader by defining a macro, skipping the SPIRV roundtrip");
+        SDL_zero(hlsl_info);
+        SDL_zero(hlsl_defines);
+        hlsl_defines[0].name = "BREAK_SHADER";
+        hlsl_defines[0].value = "1";
+        hlsl_info.source = (const char *)simple_vert_hlsl;
+        hlsl_info.entrypoint = "main";
+        hlsl_info.shader_stage = SDL_SHADERCROSS_SHADERSTAGE_VERTEX;
+        hlsl_info.defines = hlsl_defines;
+        hlsl_info.props = SDL_CreateProperties();
+        SDL_SetBooleanProperty(hlsl_info.props, SDL_SHADERCROSS_PROP_HLSL_SKIP_SPIRV_ROUNDTRIP_BOOLEAN, true);
+        shader_size = 0;
+        shader = cases[i].compile_XXXFromHLSL(&hlsl_info, &shader_size);
+        SDLTest_AssertCheck(shader == NULL, "%s should fail when getting an invalid shader (%s)", cases[i].funcname, SDL_GetError());
+        SDLTest_AssertCheck(shader_size == 0, "Size of shader returned by %s should be == 0", cases[i].funcname);
+        SDL_free(shader);
+        SDL_DestroyProperties(hlsl_info.props);
+        SDL_ClearError();
     }
     return TEST_COMPLETED;
 }
