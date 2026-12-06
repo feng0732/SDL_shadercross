@@ -3,6 +3,7 @@
 #include <SDL3/SDL_test.h>
 
 #include "shaders/hinc/simple.vert.hlsl.h"
+#include "shaders/hinc/sampler.frag.hlsl.h"
 
 static int SDLCALL shadercross_testInitQuit(void *args)
 {
@@ -323,10 +324,124 @@ static int SDLCALL shadercross_ReflectSPIRV(void *args)
     return TEST_COMPLETED;
 }
 
+static int SDLCALL shadercross_MSLConstexprSamplers(void *args)
+{
+    void *spirv_shader;
+    size_t spirv_shader_size;
+
+    (void)args;
+
+    if (!(SDL_ShaderCross_GetSPIRVShaderFormats() & SDL_GPU_SHADERFORMAT_MSL)) {
+        SDLTest_AssertPass("SDL_ShaderCross does not support SPIRV -> MSL");
+        return TEST_SKIPPED;
+    }
+    if (!(SDL_ShaderCross_GetHLSLShaderFormats() & SDL_GPU_SHADERFORMAT_SPIRV)) {
+        SDLTest_AssertPass("SDL_ShaderCross does not support HLSL -> SPIRV");
+        return TEST_SKIPPED;
+    }
+
+    /* The sampler fragment shader uses a Texture2D/SamplerState pair. */
+    SDL_ShaderCross_HLSL_Info hlsl_info;
+    SDL_zero(hlsl_info);
+    hlsl_info.source = (const char *)sampler_frag_hlsl;
+    hlsl_info.entrypoint = "main";
+    hlsl_info.shader_stage = SDL_SHADERCROSS_SHADERSTAGE_FRAGMENT;
+    spirv_shader = SDL_ShaderCross_CompileSPIRVFromHLSL(&hlsl_info, &spirv_shader_size);
+    SDLTest_AssertCheck(spirv_shader != NULL, "Compile sampler HLSL to SPIRV (%s)", SDL_GetError());
+    if (spirv_shader == NULL) {
+        return TEST_ABORTED;
+    }
+
+    SDL_ShaderCross_SPIRV_Info spirv_info;
+    SDL_zero(spirv_info);
+    spirv_info.bytecode = spirv_shader;
+    spirv_info.bytecode_size = spirv_shader_size;
+    spirv_info.entrypoint = "main";
+    spirv_info.shader_stage = SDL_SHADERCROSS_SHADERSTAGE_FRAGMENT;
+
+    /* Baseline: no constexpr property keeps a dynamic sampler argument. */
+    spirv_info.props = 0;
+    char *baseline_msl = SDL_ShaderCross_TranspileMSLFromSPIRV(&spirv_info);
+    SDLTest_AssertCheck(baseline_msl != NULL, "Transpile baseline sampler shader to MSL (%s)", SDL_GetError());
+    if (baseline_msl != NULL) {
+        SDLTest_AssertCheck(SDL_strstr(baseline_msl, "constexpr sampler") == NULL,
+            "Baseline MSL uses a dynamic sampler, not a constexpr sampler");
+        SDL_free(baseline_msl);
+    }
+
+    /* Normalized coordinates, linear filtering and repeat addressing. */
+    SDL_ShaderCross_MSLConstexprSampler constexpr_samplers[2];
+    SDL_zeroa(constexpr_samplers);
+    constexpr_samplers[0].descriptor_set = 0;
+    constexpr_samplers[0].binding = 0;
+    constexpr_samplers[0].coordinate_type = SDL_SHADERCROSS_MSL_SAMPLER_COORDINATE_NORMALIZED;
+    constexpr_samplers[0].min_filter = SDL_SHADERCROSS_MSL_SAMPLER_FILTER_LINEAR;
+    constexpr_samplers[0].mag_filter = SDL_SHADERCROSS_MSL_SAMPLER_FILTER_LINEAR;
+    constexpr_samplers[0].mipmap_mode = SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_LINEAR;
+    constexpr_samplers[0].address_mode_u = SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_REPEAT;
+    constexpr_samplers[0].address_mode_v = SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_REPEAT;
+    constexpr_samplers[0].address_mode_w = SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_REPEAT;
+    constexpr_samplers[1].descriptor_set = SDL_SHADERCROSS_MSL_CONSTEXPR_SAMPLER_TERMINATOR;
+    constexpr_samplers[1].binding = SDL_SHADERCROSS_MSL_CONSTEXPR_SAMPLER_TERMINATOR;
+
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetPointerProperty(props, SDL_SHADERCROSS_PROP_SPIRV_MSL_CONSTEXPR_SAMPLERS_POINTER, constexpr_samplers);
+    spirv_info.props = props;
+
+    char *normalized_msl = SDL_ShaderCross_TranspileMSLFromSPIRV(&spirv_info);
+    SDLTest_AssertCheck(normalized_msl != NULL, "Transpile normalized constexpr sampler to MSL (%s)", SDL_GetError());
+    if (normalized_msl != NULL) {
+        SDLTest_AssertCheck(SDL_strstr(normalized_msl, "constexpr sampler") != NULL,
+            "Normalized request emits a Metal constexpr sampler");
+        SDLTest_AssertCheck(SDL_strstr(normalized_msl, "filter::linear") != NULL,
+            "Normalized request preserves linear filtering");
+        SDLTest_AssertCheck(SDL_strstr(normalized_msl, "address::repeat") != NULL,
+            "Normalized request preserves repeat addressing");
+        SDL_free(normalized_msl);
+    }
+
+    /* Pixel (unnormalized) coordinates require nearest filtering and clamp-to-edge. */
+    constexpr_samplers[0].coordinate_type = SDL_SHADERCROSS_MSL_SAMPLER_COORDINATE_PIXEL;
+    constexpr_samplers[0].min_filter = SDL_SHADERCROSS_MSL_SAMPLER_FILTER_NEAREST;
+    constexpr_samplers[0].mag_filter = SDL_SHADERCROSS_MSL_SAMPLER_FILTER_NEAREST;
+    constexpr_samplers[0].mipmap_mode = SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_NONE;
+    constexpr_samplers[0].address_mode_u = SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+    constexpr_samplers[0].address_mode_v = SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+    constexpr_samplers[0].address_mode_w = SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+
+    char *pixel_msl = SDL_ShaderCross_TranspileMSLFromSPIRV(&spirv_info);
+    SDLTest_AssertCheck(pixel_msl != NULL, "Transpile pixel constexpr sampler to MSL (%s)", SDL_GetError());
+    if (pixel_msl != NULL) {
+        SDLTest_AssertCheck(SDL_strstr(pixel_msl, "constexpr sampler") != NULL,
+            "Pixel request emits a Metal constexpr sampler");
+        SDLTest_AssertCheck(SDL_strstr(pixel_msl, "coord::pixel") != NULL,
+            "Pixel request preserves the unnormalized coordinate convention");
+        SDL_free(pixel_msl);
+    }
+
+    /* An unsupported pixel/linear combination must fail instead of changing the result. */
+    constexpr_samplers[0].min_filter = SDL_SHADERCROSS_MSL_SAMPLER_FILTER_LINEAR;
+    char *invalid_msl = SDL_ShaderCross_TranspileMSLFromSPIRV(&spirv_info);
+    SDLTest_AssertCheck(invalid_msl == NULL,
+        "Pixel coordinates with linear filtering are rejected");
+    SDL_free(invalid_msl);
+
+    /* A binding that does not identify a sampler must also fail clearly. */
+    constexpr_samplers[0].binding = 9;
+    constexpr_samplers[0].min_filter = SDL_SHADERCROSS_MSL_SAMPLER_FILTER_NEAREST;
+    char *missing_msl = SDL_ShaderCross_TranspileMSLFromSPIRV(&spirv_info);
+    SDLTest_AssertCheck(missing_msl == NULL,
+        "A constexpr sampler request for an unknown binding is rejected");
+    SDL_free(missing_msl);
+
+    SDL_DestroyProperties(props);
+    SDL_free(spirv_shader);
+    return TEST_COMPLETED;
+}
+
 static const SDLTest_TestCaseReference shadercrossInitQuit = {
     shadercross_testInitQuit, "shadercrossInitQuit", "Test SDL_ShaderCross_Init and SDL_ShaderCross_Quit", TEST_ENABLED
 };
-
 static const SDLTest_TestCaseReference shadercrossCompileHLSL = {
     shadercross_CompileHLSL_to_XXX, "shadercross_CompileHLSL", "Compile HLSL -> {DXBC, DXIL, SPIRV}", TEST_ENABLED
 };
@@ -343,12 +458,17 @@ static const SDLTest_TestCaseReference shadercrossTranspileSPIRVToMSL = {
     shadercross_ReflectSPIRV, "shadercross_ReflectSPIRV", "Reflect SPIRV", TEST_ENABLED
 };
 
+static const SDLTest_TestCaseReference shadercrossMSLConstexprSamplers = {
+    shadercross_MSLConstexprSamplers, "shadercross_MSLConstexprSamplers", "Map sampler state to Metal constexpr samplers", TEST_ENABLED
+};
+
 static const SDLTest_TestCaseReference *shadercrossTests[] = {
     &shadercrossInitQuit,
     &shadercrossCompileHLSL,
     &shadercrossCompileSPIRV,
     &shadercrossTranspileSPIRVToMSL,
     &shadercrossReflectSPIRV,
+    &shadercrossMSLConstexprSamplers,
     NULL
 };
 

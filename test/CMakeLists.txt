@@ -2,6 +2,7 @@ enable_testing()
 
 set(shader_sources
     "shaders/simple.vert.hlsl"
+    "shaders/sampler.frag.hlsl"
 )
 
 find_package(Python3 COMPONENTS Interpreter)

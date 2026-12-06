@@ -876,6 +876,300 @@ static void SDL_ShaderCross_INTERNAL_DestroyTranspileContext(
     SDL_free(context);
 }
 
+/*
+ * Rewrite dynamic samplers into Metal constexpr samplers so that the
+ * filtering, addressing and coordinate conventions travel with the texture
+ * semantic instead of being supplied separately at bind time.
+ *
+ * The requested state is validated before any IR is modified: an unsupported
+ * combination (or a descriptor set/binding that does not identify a sampler)
+ * fails the whole translation with a precise error while leaving the rest of
+ * the resource bindings untouched.
+ */
+static bool SDL_ShaderCross_INTERNAL_ApplyMSLConstexprSamplers(
+    spvc_context context,
+    spvc_compiler compiler,
+    SDL_PropertiesID props)
+{
+    if (props == 0 ||
+        SDL_GetPropertyType(props, SDL_SHADERCROSS_PROP_SPIRV_MSL_CONSTEXPR_SAMPLERS_POINTER) != SDL_PROPERTY_TYPE_POINTER) {
+        return true;
+    }
+
+    const SDL_ShaderCross_MSLConstexprSampler *requested =
+        (const SDL_ShaderCross_MSLConstexprSampler *)SDL_GetPointerProperty(
+            props, SDL_SHADERCROSS_PROP_SPIRV_MSL_CONSTEXPR_SAMPLERS_POINTER, NULL);
+    if (requested == NULL) {
+        return true;
+    }
+
+    spvc_resources resources = NULL;
+    spvc_reflected_resource *reflected_resources = NULL;
+
+    /*
+     * Every sampler the shader actually uses has to carry the same descriptor
+     * set and binding decorations as the other resources, so collect the set of
+     * valid sampler identities up front and verify against it.
+     */
+    size_t num_sampled_images = 0;
+    size_t num_separate_samplers = 0;
+    size_t count = 0;
+    spvc_reflected_resource *sampler_resources = NULL;
+
+    spvc_set active_variables;
+    spvc_result result = spvc_compiler_get_active_interface_variables(compiler, &active_variables);
+    if (result < 0) {
+        SPVC_ERROR(spvc_compiler_get_active_interface_variables);
+        return false;
+    }
+
+    result = spvc_compiler_create_shader_resources_for_active_variables(compiler, &resources, active_variables);
+    if (result < 0) {
+        SPVC_ERROR(spvc_compiler_create_shader_resources_for_active_variables);
+        return false;
+    }
+
+    result = spvc_resources_get_resource_list_for_type(
+        resources,
+        SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
+        (const spvc_reflected_resource **)&reflected_resources,
+        &num_sampled_images);
+    if (result < 0) {
+        SPVC_ERROR(spvc_resources_get_resource_list_for_type);
+        return false;
+    }
+
+    result = spvc_resources_get_resource_list_for_type(
+        resources,
+        SPVC_RESOURCE_TYPE_SEPARATE_SAMPLERS,
+        (const spvc_reflected_resource **)&reflected_resources,
+        &num_separate_samplers);
+    if (result < 0) {
+        SPVC_ERROR(spvc_resources_get_resource_list_for_type);
+        return false;
+    }
+
+    /* Combined image-samplers and separate samplers are both remappable. */
+    const size_t total_samplers = num_sampled_images + num_separate_samplers;
+    if (total_samplers > 0) {
+        sampler_resources = (spvc_reflected_resource *)SDL_malloc(sizeof(spvc_reflected_resource) * total_samplers);
+        if (sampler_resources == NULL) {
+            return false;
+        }
+    }
+
+    result = spvc_resources_get_resource_list_for_type(
+        resources,
+        SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
+        (const spvc_reflected_resource **)&reflected_resources,
+        &num_sampled_images);
+    if (result < 0) {
+        SPVC_ERROR(spvc_resources_get_resource_list_for_type);
+        SDL_free(sampler_resources);
+        return false;
+    }
+    for (size_t i = 0; i < num_sampled_images; i += 1) {
+        sampler_resources[count++] = reflected_resources[i];
+    }
+
+    result = spvc_resources_get_resource_list_for_type(
+        resources,
+        SPVC_RESOURCE_TYPE_SEPARATE_SAMPLERS,
+        (const spvc_reflected_resource **)&reflected_resources,
+        &num_separate_samplers);
+    if (result < 0) {
+        SPVC_ERROR(spvc_resources_get_resource_list_for_type);
+        SDL_free(sampler_resources);
+        return false;
+    }
+    for (size_t i = 0; i < num_separate_samplers; i += 1) {
+        sampler_resources[count++] = reflected_resources[i];
+    }
+
+    /* First pass: validate every requested sampler before touching the IR. */
+    for (const SDL_ShaderCross_MSLConstexprSampler *entry = requested;
+         entry->descriptor_set != SDL_SHADERCROSS_MSL_CONSTEXPR_SAMPLER_TERMINATOR &&
+         entry->binding != SDL_SHADERCROSS_MSL_CONSTEXPR_SAMPLER_TERMINATOR;
+         entry += 1) {
+
+        bool matched = false;
+        for (size_t i = 0; i < count; i += 1) {
+            const spvc_reflected_resource *resource = &sampler_resources[i];
+            if (!spvc_compiler_has_decoration(compiler, resource->id, SpvDecorationDescriptorSet) ||
+                !spvc_compiler_has_decoration(compiler, resource->id, SpvDecorationBinding)) {
+                continue;
+            }
+
+            unsigned descriptor_set = spvc_compiler_get_decoration(compiler, resource->id, SpvDecorationDescriptorSet);
+            unsigned binding = spvc_compiler_get_decoration(compiler, resource->id, SpvDecorationBinding);
+            if (descriptor_set != entry->descriptor_set || binding != entry->binding) {
+                continue;
+            }
+
+            spvc_type type = spvc_compiler_get_type_handle(compiler, resource->base_type_id);
+            if (spvc_type_get_num_array_dimensions(type) != 0) {
+                SDL_SetError("Cannot make an array of samplers constexpr (descriptor set %u, binding %u)!",
+                    entry->descriptor_set, entry->binding);
+                SDL_free(sampler_resources);
+                return false;
+            }
+
+            matched = true;
+            break;
+        }
+
+        if (!matched) {
+            SDL_SetError("No sampler found at descriptor set %u, binding %u for constexpr sampler remap!",
+                entry->descriptor_set, entry->binding);
+            SDL_free(sampler_resources);
+            return false;
+        }
+
+        /*
+         * Metal only supports pixel (unnormalized) coordinates with nearest
+         * filtering and clamp-to-edge addressing on every axis. Reject any
+         * other request rather than emitting a sampler that changes the result.
+         */
+        if (entry->coordinate_type != SDL_SHADERCROSS_MSL_SAMPLER_COORDINATE_NORMALIZED &&
+            entry->coordinate_type != SDL_SHADERCROSS_MSL_SAMPLER_COORDINATE_PIXEL) {
+            SDL_SetError("Unknown sampler coordinate type %u (descriptor set %u, binding %u)!",
+                (unsigned)entry->coordinate_type, entry->descriptor_set, entry->binding);
+            SDL_free(sampler_resources);
+            return false;
+        }
+
+        if (entry->min_filter != SDL_SHADERCROSS_MSL_SAMPLER_FILTER_NEAREST &&
+            entry->min_filter != SDL_SHADERCROSS_MSL_SAMPLER_FILTER_LINEAR) {
+            SDL_SetError("Unknown minification filter %u (descriptor set %u, binding %u)!",
+                (unsigned)entry->min_filter, entry->descriptor_set, entry->binding);
+            SDL_free(sampler_resources);
+            return false;
+        }
+
+        if (entry->mag_filter != SDL_SHADERCROSS_MSL_SAMPLER_FILTER_NEAREST &&
+            entry->mag_filter != SDL_SHADERCROSS_MSL_SAMPLER_FILTER_LINEAR) {
+            SDL_SetError("Unknown magnification filter %u (descriptor set %u, binding %u)!",
+                (unsigned)entry->mag_filter, entry->descriptor_set, entry->binding);
+            SDL_free(sampler_resources);
+            return false;
+        }
+
+        if (entry->mipmap_mode != SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_NONE &&
+            entry->mipmap_mode != SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_NEAREST &&
+            entry->mipmap_mode != SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_LINEAR) {
+            SDL_SetError("Unknown mipmap mode %u (descriptor set %u, binding %u)!",
+                (unsigned)entry->mipmap_mode, entry->descriptor_set, entry->binding);
+            SDL_free(sampler_resources);
+            return false;
+        }
+
+        const SDL_ShaderCross_MSLSamplerAddressMode address_modes[3] = {
+            entry->address_mode_u, entry->address_mode_v, entry->address_mode_w
+        };
+        for (int axis = 0; axis < 3; axis += 1) {
+            if (address_modes[axis] != SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_REPEAT &&
+                address_modes[axis] != SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_MIRRORED_REPEAT &&
+                address_modes[axis] != SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE &&
+                address_modes[axis] != SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_BORDER) {
+                SDL_SetError("Unknown address mode %u (descriptor set %u, binding %u)!",
+                    (unsigned)address_modes[axis], entry->descriptor_set, entry->binding);
+                SDL_free(sampler_resources);
+                return false;
+            }
+        }
+
+        if (entry->coordinate_type == SDL_SHADERCROSS_MSL_SAMPLER_COORDINATE_PIXEL) {
+            if (entry->min_filter != SDL_SHADERCROSS_MSL_SAMPLER_FILTER_NEAREST ||
+                entry->mag_filter != SDL_SHADERCROSS_MSL_SAMPLER_FILTER_NEAREST ||
+                entry->address_mode_u != SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE ||
+                entry->address_mode_v != SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE ||
+                entry->address_mode_w != SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE) {
+                SDL_SetError("Pixel (unnormalized) constexpr samplers require nearest filtering and clamp-to-edge addressing on every axis (descriptor set %u, binding %u)!",
+                    entry->descriptor_set, entry->binding);
+                SDL_free(sampler_resources);
+                return false;
+            }
+        }
+    }
+
+    /* Second pass: the requests are valid, so apply them. */
+    for (const SDL_ShaderCross_MSLConstexprSampler *entry = requested;
+         entry->descriptor_set != SDL_SHADERCROSS_MSL_CONSTEXPR_SAMPLER_TERMINATOR &&
+         entry->binding != SDL_SHADERCROSS_MSL_CONSTEXPR_SAMPLER_TERMINATOR;
+         entry += 1) {
+
+        spvc_msl_constexpr_sampler sampler;
+        spvc_msl_constexpr_sampler_init(&sampler);
+
+        sampler.coord = (entry->coordinate_type == SDL_SHADERCROSS_MSL_SAMPLER_COORDINATE_PIXEL)
+            ? SPVC_MSL_SAMPLER_COORD_PIXEL
+            : SPVC_MSL_SAMPLER_COORD_NORMALIZED;
+
+        sampler.min_filter = (entry->min_filter == SDL_SHADERCROSS_MSL_SAMPLER_FILTER_LINEAR)
+            ? SPVC_MSL_SAMPLER_FILTER_LINEAR
+            : SPVC_MSL_SAMPLER_FILTER_NEAREST;
+        sampler.mag_filter = (entry->mag_filter == SDL_SHADERCROSS_MSL_SAMPLER_FILTER_LINEAR)
+            ? SPVC_MSL_SAMPLER_FILTER_LINEAR
+            : SPVC_MSL_SAMPLER_FILTER_NEAREST;
+
+        switch (entry->mipmap_mode) {
+        case SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_NONE:
+            sampler.mip_filter = SPVC_MSL_SAMPLER_MIP_FILTER_NONE;
+            break;
+        case SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_NEAREST:
+            sampler.mip_filter = SPVC_MSL_SAMPLER_MIP_FILTER_NEAREST;
+            break;
+        case SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_LINEAR:
+            sampler.mip_filter = SPVC_MSL_SAMPLER_MIP_FILTER_LINEAR;
+            break;
+        default:
+            SDL_SetError("Unknown mipmap mode %u for constexpr sampler (descriptor set %u, binding %u)!",
+                (unsigned)entry->mipmap_mode, entry->descriptor_set, entry->binding);
+            SDL_free(sampler_resources);
+            return false;
+        }
+
+        const SDL_ShaderCross_MSLSamplerAddressMode address_modes[3] = {
+            entry->address_mode_u, entry->address_mode_v, entry->address_mode_w
+        };
+        spvc_msl_sampler_address *targets[3] = {
+            &sampler.s_address, &sampler.t_address, &sampler.r_address
+        };
+        for (int axis = 0; axis < 3; axis += 1) {
+            switch (address_modes[axis]) {
+            case SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_REPEAT:
+                *targets[axis] = SPVC_MSL_SAMPLER_ADDRESS_REPEAT;
+                break;
+            case SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_MIRRORED_REPEAT:
+                *targets[axis] = SPVC_MSL_SAMPLER_ADDRESS_MIRRORED_REPEAT;
+                break;
+            case SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE:
+                *targets[axis] = SPVC_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+                break;
+            case SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_BORDER:
+                *targets[axis] = SPVC_MSL_SAMPLER_ADDRESS_CLAMP_TO_BORDER;
+                break;
+            default:
+                SDL_SetError("Unknown address mode %u for constexpr sampler (descriptor set %u, binding %u)!",
+                    (unsigned)address_modes[axis], entry->descriptor_set, entry->binding);
+                SDL_free(sampler_resources);
+                return false;
+            }
+        }
+
+        result = spvc_compiler_msl_remap_constexpr_sampler_by_binding(
+            compiler, entry->descriptor_set, entry->binding, &sampler);
+        if (result < 0) {
+            SPVC_ERROR(spvc_compiler_msl_remap_constexpr_sampler_by_binding);
+            SDL_free(sampler_resources);
+            return false;
+        }
+    }
+
+    SDL_free(sampler_resources);
+    return true;
+}
+
 static SPIRVTranspileContext *SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
     spvc_backend backend,
     unsigned shadermodel, // only used for HLSL
@@ -1615,6 +1909,15 @@ static SPIRVTranspileContext *SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
                 spvc_context_destroy(context);
                 return NULL;
             }
+        }
+    }
+
+    if (backend == SPVC_BACKEND_MSL) {
+        /* Fold requested sampler state into Metal constexpr samplers so the
+         * coordinate/filter/addressing conventions stay bound to the texture. */
+        if (!SDL_ShaderCross_INTERNAL_ApplyMSLConstexprSamplers(context, compiler, props)) {
+            spvc_context_destroy(context);
+            return NULL;
         }
     }
 

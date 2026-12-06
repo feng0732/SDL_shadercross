@@ -113,6 +113,7 @@ typedef struct SDL_ShaderCross_SPIRV_Info
 
 #define SDL_SHADERCROSS_PROP_SPIRV_PSSL_COMPATIBILITY_BOOLEAN "SDL_shadercross.spirv.pssl.compatibility"
 #define SDL_SHADERCROSS_PROP_SPIRV_MSL_VERSION_STRING "SDL_shadercross.spirv.msl.version"
+#define SDL_SHADERCROSS_PROP_SPIRV_MSL_CONSTEXPR_SAMPLERS_POINTER "SDL_shadercross.spirv.msl.constexpr_samplers"
 #define SDL_SHADERCROSS_PROP_HLSL_SKIP_SPIRV_ROUNDTRIP_BOOLEAN "SDL_shadercross.hlsl.skip_spirv_roundtrip"
 
 typedef struct SDL_ShaderCross_HLSL_Define
@@ -131,6 +132,81 @@ typedef struct SDL_ShaderCross_HLSL_Info
 
     SDL_PropertiesID props;                    /**< A properties ID for extensions. Should be 0 if no extensions are needed. */
 } SDL_ShaderCross_HLSL_Info;
+
+/**
+ * Specifies whether a Metal constexpr sampler uses normalized or pixel
+ * (unnormalized) texture coordinates.
+ */
+typedef enum SDL_ShaderCross_MSLSamplerCoordinateType
+{
+    SDL_SHADERCROSS_MSL_SAMPLER_COORDINATE_NORMALIZED = 0,  /**< Coordinates are in the normalized [0, 1) range. */
+    SDL_SHADERCROSS_MSL_SAMPLER_COORDINATE_PIXEL = 1        /**< Coordinates are texel-space pixel coordinates. */
+} SDL_ShaderCross_MSLSamplerCoordinateType;
+
+/**
+ * Specifies the magnification or minification filter used by a Metal
+ * constexpr sampler.
+ */
+typedef enum SDL_ShaderCross_MSLSamplerFilterMode
+{
+    SDL_SHADERCROSS_MSL_SAMPLER_FILTER_NEAREST = 0,  /**< Nearest (point) filtering. */
+    SDL_SHADERCROSS_MSL_SAMPLER_FILTER_LINEAR = 1    /**< Linear filtering. */
+} SDL_ShaderCross_MSLSamplerFilterMode;
+
+/**
+ * Specifies the mipmap filter used by a Metal constexpr sampler.
+ */
+typedef enum SDL_ShaderCross_MSLSamplerMipmapMode
+{
+    SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_NONE = 0,    /**< Mipmapping is disabled. */
+    SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_NEAREST = 1, /**< Nearest (point) mip filtering. */
+    SDL_SHADERCROSS_MSL_SAMPLER_MIPMAP_LINEAR = 2   /**< Linear mip filtering. */
+} SDL_ShaderCross_MSLSamplerMipmapMode;
+
+/**
+ * Specifies the addressing mode of a Metal constexpr sampler for a
+ * coordinate that falls outside the texture bounds.
+ */
+typedef enum SDL_ShaderCross_MSLSamplerAddressMode
+{
+    SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_REPEAT = 0,           /**< The coordinate wraps around. */
+    SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_MIRRORED_REPEAT = 1,  /**< The coordinate wraps around mirrored. */
+    SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_EDGE = 2,    /**< The coordinate clamps to the texture edge. */
+    SDL_SHADERCROSS_MSL_SAMPLER_ADDRESS_CLAMP_TO_BORDER = 3   /**< The coordinate clamps to a transparent-black border. */
+} SDL_ShaderCross_MSLSamplerAddressMode;
+
+/**
+ * Describes a Metal constexpr sampler that should replace the dynamic
+ * sampler bound at the given descriptor set and binding.
+ *
+ * A Metal constexpr sampler carries its filtering, addressing and coordinate
+ * state directly in the shader, so the texture coordinate math and the
+ * sampler state always stay attached to the same texture semantic. The
+ * descriptor set and binding identify which SPIR-V sampler (separate sampler
+ * or combined image-sampler) the constexpr sampler replaces.
+ *
+ * Pixel (unnormalized) coordinates are only valid together with nearest
+ * filtering and clamp-to-edge addressing on every axis; requesting any other
+ * combination is rejected up front instead of silently changing the result.
+ */
+typedef struct SDL_ShaderCross_MSLConstexprSampler
+{
+    Uint32 descriptor_set;                                        /**< The SPIR-V descriptor set of the sampler to replace. */
+    Uint32 binding;                                               /**< The SPIR-V binding of the sampler to replace. */
+    SDL_ShaderCross_MSLSamplerCoordinateType coordinate_type;     /**< Normalized or pixel (unnormalized) coordinates. */
+    SDL_ShaderCross_MSLSamplerFilterMode min_filter;              /**< The minification filter. */
+    SDL_ShaderCross_MSLSamplerFilterMode mag_filter;              /**< The magnification filter. */
+    SDL_ShaderCross_MSLSamplerMipmapMode mipmap_mode;             /**< The mipmap filter. */
+    SDL_ShaderCross_MSLSamplerAddressMode address_mode_u;         /**< The addressing mode for the U coordinate. */
+    SDL_ShaderCross_MSLSamplerAddressMode address_mode_v;         /**< The addressing mode for the V coordinate. */
+    SDL_ShaderCross_MSLSamplerAddressMode address_mode_w;         /**< The addressing mode for the W coordinate. */
+} SDL_ShaderCross_MSLConstexprSampler;
+
+/**
+ * Sentinel value used in either descriptor_set or binding to terminate an
+ * array of SDL_ShaderCross_MSLConstexprSampler.
+ */
+#define SDL_SHADERCROSS_MSL_CONSTEXPR_SAMPLER_TERMINATOR 0xFFFFFFFFu
 
 /**
  * Initializes SDL_shadercross
@@ -162,6 +238,7 @@ extern SDL_DECLSPEC SDL_GPUShaderFormat SDLCALL SDL_ShaderCross_GetSPIRVShaderFo
  * These are the optional properties that can be used:
  *
  * - `SDL_SHADERCROSS_PROP_SPIRV_MSL_VERSION_STRING`: specifies the MSL version that should be emitted. Defaults to 1.2.0.
+ * - `SDL_SHADERCROSS_PROP_SPIRV_MSL_CONSTEXPR_SAMPLERS_POINTER`: a pointer to an array of SDL_ShaderCross_MSLConstexprSampler describing Metal constexpr samplers. The array is read until a sampler whose descriptor set and binding are both equal to SDL_SHADERCROSS_MSL_CONSTEXPR_SAMPLER_TERMINATOR is encountered. Sampler state that the target cannot represent (such as linear filtering or a non-clamping address mode with pixel coordinates) causes the call to fail with an error instead of altering the sampling result. This property is ignored by the non-Metal backends.
  *
  * \param info a struct describing the shader to transpile.
  * \returns an SDL_malloc'd string containing MSL code.
