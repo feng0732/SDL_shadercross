@@ -872,7 +872,17 @@ typedef struct SPIRVTranspileContext {
 static void SDL_ShaderCross_INTERNAL_DestroyTranspileContext(
     SPIRVTranspileContext *context)
 {
-    spvc_context_destroy(context->context);
+    if (context == NULL) {
+        return;
+    }
+    if (context->context != NULL) {
+        /* Contexts served from the transpile cache own their copied strings
+         * instead of a live SPIRV-Cross context. */
+        spvc_context_destroy(context->context);
+    } else {
+        SDL_free((void *)context->translated_source);
+        SDL_free((void *)context->cleansed_entrypoint);
+    }
     SDL_free(context);
 }
 
@@ -1650,6 +1660,302 @@ static SPIRVTranspileContext *SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
     return transpileContext;
 }
 
+/*
+ * Transpilation cache
+ *
+ * A transpilation is uniquely determined by the SPIR-V input together with
+ * the target backend, the backend-specific options (shader model, shader
+ * stage, entry point) and every property affecting code generation. The key
+ * therefore folds all of these values into two independent CRC-32 hashes,
+ * and lookups additionally compare every scalar key field before serving a
+ * hit, so two distinct requests can never share a result.
+ *
+ * Only successful transpilations are inserted. A failed transpilation leaves
+ * no trace, so a later request for the same input is recomputed.
+ */
+#define SDL_SHADERCROSS_TRANSPILE_CACHE_ENTRIES 64
+
+typedef struct TranspileCacheEntry
+{
+    bool used;
+    /* Key fields */
+    spvc_backend backend;
+    unsigned shadermodel;
+    SDL_ShaderCross_ShaderStage shader_stage;
+    Uint32 input_crc;
+    Uint32 options_crc;
+    char *entrypoint;
+    /* Cached result, deep-copied so it survives the SPIRV-Cross context */
+    char *translated_source;
+    char *cleansed_entrypoint;
+} TranspileCacheEntry;
+
+static TranspileCacheEntry transpile_cache[SDL_SHADERCROSS_TRANSPILE_CACHE_ENTRIES];
+static Uint32 transpile_cache_next;
+static SDL_Mutex *transpile_cache_mutex;
+
+static void SDL_ShaderCross_INTERNAL_ReleaseCacheEntry(TranspileCacheEntry *entry)
+{
+    SDL_free(entry->entrypoint);
+    SDL_free(entry->translated_source);
+    SDL_free(entry->cleansed_entrypoint);
+    SDL_zerop(entry);
+}
+
+static void SDL_ShaderCross_INTERNAL_ClearTranspileCache(void)
+{
+    for (Uint32 i = 0; i < SDL_SHADERCROSS_TRANSPILE_CACHE_ENTRIES; i += 1) {
+        if (transpile_cache[i].used) {
+            SDL_ShaderCross_INTERNAL_ReleaseCacheEntry(&transpile_cache[i]);
+        }
+    }
+    transpile_cache_next = 0;
+}
+
+/* Fold every property of a properties group into the options hash. The names
+ * are enumerated into an array and sorted first, so the hash does not depend
+ * on property enumeration order. */
+typedef struct PropertyNameList
+{
+    char **names;
+    Uint32 count;
+    Uint32 capacity;
+} PropertyNameList;
+
+static void SDLCALL SDL_ShaderCross_INTERNAL_CollectPropertyName(void *userdata, SDL_PropertiesID props, const char *name)
+{
+    PropertyNameList *list = (PropertyNameList *)userdata;
+    char **names;
+    char *name_copy;
+
+    (void) props;
+    name_copy = SDL_strdup(name);
+    if (name_copy == NULL) {
+        return;
+    }
+    if (list->count == list->capacity) {
+        Uint32 new_capacity = list->capacity == 0 ? 8 : list->capacity * 2;
+        names = (char **)SDL_realloc(list->names, new_capacity * sizeof(*list->names));
+        if (names == NULL) {
+            SDL_free(name_copy);
+            return;
+        }
+        list->names = names;
+        list->capacity = new_capacity;
+    }
+    list->names[list->count] = name_copy;
+    list->count += 1;
+}
+
+static int SDLCALL SDL_ShaderCross_INTERNAL_ComparePropertyNames(const void *a, const void *b)
+{
+    const char *const *name_a = (const char *const *)a;
+    const char *const *name_b = (const char *const *)b;
+    return SDL_strcmp(*name_a, *name_b);
+}
+
+static Uint32 SDL_ShaderCross_INTERNAL_HashProperties(SDL_PropertiesID props, Uint32 crc)
+{
+    PropertyNameList list;
+
+    SDL_zerop(&list);
+    if (props != 0) {
+        SDL_EnumerateProperties(props, SDL_ShaderCross_INTERNAL_CollectPropertyName, &list);
+        if (list.count > 1) {
+            SDL_qsort(list.names, list.count, sizeof(*list.names), SDL_ShaderCross_INTERNAL_ComparePropertyNames);
+        }
+    }
+
+    for (Uint32 i = 0; i < list.count; i += 1) {
+        const char *name = list.names[i];
+        SDL_PropertyType type;
+        Uint32 type_tag;
+
+        /* Include the NUL terminator so adjacent strings can never collide. */
+        crc = SDL_crc32(crc, name, SDL_strlen(name) + 1);
+        type = props != 0 ? SDL_GetPropertyType(props, name) : SDL_PROPERTY_TYPE_INVALID;
+        type_tag = (Uint32)type;
+        crc = SDL_crc32(crc, &type_tag, sizeof(type_tag));
+
+        switch (type) {
+        case SDL_PROPERTY_TYPE_BOOLEAN: {
+            bool value = SDL_GetBooleanProperty(props, name, false);
+            Uint8 byte = value ? 1 : 0;
+            crc = SDL_crc32(crc, &byte, sizeof(byte));
+            break;
+        }
+        case SDL_PROPERTY_TYPE_NUMBER: {
+            Sint64 value = SDL_GetNumberProperty(props, name, 0);
+            crc = SDL_crc32(crc, &value, sizeof(value));
+            break;
+        }
+        case SDL_PROPERTY_TYPE_FLOAT: {
+            float value = SDL_GetFloatProperty(props, name, 0.0f);
+            crc = SDL_crc32(crc, &value, sizeof(value));
+            break;
+        }
+        case SDL_PROPERTY_TYPE_STRING: {
+            const char *value = SDL_GetStringProperty(props, name, "");
+            if (value != NULL) {
+                crc = SDL_crc32(crc, value, SDL_strlen(value) + 1);
+            }
+            break;
+        }
+        case SDL_PROPERTY_TYPE_POINTER: {
+            void *value = SDL_GetPointerProperty(props, name, NULL);
+            crc = SDL_crc32(crc, &value, sizeof(value));
+            break;
+        }
+        case SDL_PROPERTY_TYPE_INVALID:
+        default:
+            break;
+        }
+    }
+
+    for (Uint32 i = 0; i < list.count; i += 1) {
+        SDL_free(list.names[i]);
+    }
+    SDL_free(list.names);
+    return crc;
+}
+
+static bool SDL_ShaderCross_INTERNAL_KeysMatch(
+    const TranspileCacheEntry *entry,
+    spvc_backend backend,
+    unsigned shadermodel,
+    SDL_ShaderCross_ShaderStage shader_stage,
+    Uint32 input_crc,
+    Uint32 options_crc,
+    const char *entrypoint)
+{
+    return entry->used
+        && entry->backend == backend
+        && entry->shadermodel == shadermodel
+        && entry->shader_stage == shader_stage
+        && entry->input_crc == input_crc
+        && entry->options_crc == options_crc
+        && entry->entrypoint != NULL
+        && SDL_strcmp(entry->entrypoint, entrypoint) == 0;
+}
+
+static SPIRVTranspileContext *SDL_ShaderCross_INTERNAL_TranspileFromSPIRVCached(
+    spvc_backend backend,
+    unsigned shadermodel,
+    SDL_ShaderCross_ShaderStage shader_stage,
+    const Uint8 *code,
+    size_t codeSize,
+    const char *entrypoint,
+    SDL_PropertiesID props)
+{
+    Uint32 input_crc;
+    Uint32 options_crc;
+
+    input_crc = SDL_crc32(0, code, codeSize);
+
+    /* Two independent CRC-32 runs with different seeds keep the target and
+     * the options from collapsing onto the same checksum as the input. */
+    options_crc = SDL_crc32(0x12345678u, &backend, sizeof(backend));
+    options_crc = SDL_crc32(options_crc, &shadermodel, sizeof(shadermodel));
+    options_crc = SDL_crc32(options_crc, &shader_stage, sizeof(shader_stage));
+    options_crc = SDL_crc32(options_crc, &codeSize, sizeof(codeSize));
+    if (entrypoint != NULL) {
+        options_crc = SDL_crc32(options_crc, entrypoint, SDL_strlen(entrypoint) + 1);
+    }
+    options_crc = SDL_ShaderCross_INTERNAL_HashProperties(props, options_crc);
+    /* A second checksum over the input guards against single-hash collisions
+     * between different SPIR-V blobs. */
+    input_crc = SDL_crc32(input_crc, &options_crc, sizeof(options_crc));
+
+    if (transpile_cache_mutex != NULL) {
+        SDL_LockMutex(transpile_cache_mutex);
+        for (Uint32 i = 0; i < SDL_SHADERCROSS_TRANSPILE_CACHE_ENTRIES; i += 1) {
+            if (SDL_ShaderCross_INTERNAL_KeysMatch(
+                    &transpile_cache[i],
+                    backend, shadermodel, shader_stage,
+                    input_crc, options_crc, entrypoint)) {
+                SPIRVTranspileContext *cached = SDL_malloc(sizeof(SPIRVTranspileContext));
+                if (cached != NULL) {
+                    cached->context = NULL;
+                    cached->translated_source = SDL_strdup(transpile_cache[i].translated_source);
+                    cached->cleansed_entrypoint = SDL_strdup(transpile_cache[i].cleansed_entrypoint);
+                    if (cached->translated_source != NULL && cached->cleansed_entrypoint != NULL) {
+                        SDL_UnlockMutex(transpile_cache_mutex);
+                        return cached;
+                    }
+                    SDL_free((void *)cached->translated_source);
+                    SDL_free((void *)cached->cleansed_entrypoint);
+                    SDL_free(cached);
+                }
+                break;
+            }
+        }
+        SDL_UnlockMutex(transpile_cache_mutex);
+    }
+
+    SPIRVTranspileContext *transpileContext = SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
+        backend,
+        shadermodel,
+        shader_stage,
+        code,
+        codeSize,
+        entrypoint,
+        props);
+
+    if (transpileContext == NULL) {
+        /* Nothing is cached for failed transpilations, so the next request
+         * performs a fresh conversion instead of reusing this failure. */
+        return NULL;
+    }
+
+    if (transpile_cache_mutex != NULL) {
+        SDL_LockMutex(transpile_cache_mutex);
+
+        /* Another thread may have inserted the same entry while we were
+         * transpiling; drop our copy in that case. */
+        bool already_cached = false;
+        for (Uint32 i = 0; i < SDL_SHADERCROSS_TRANSPILE_CACHE_ENTRIES; i += 1) {
+            if (SDL_ShaderCross_INTERNAL_KeysMatch(
+                    &transpile_cache[i],
+                    backend, shadermodel, shader_stage,
+                    input_crc, options_crc, entrypoint)) {
+                already_cached = true;
+                break;
+            }
+        }
+
+        if (!already_cached) {
+            TranspileCacheEntry *slot = &transpile_cache[transpile_cache_next];
+            char *source_copy = SDL_strdup(transpileContext->translated_source);
+            char *entrypoint_copy = SDL_strdup(transpileContext->cleansed_entrypoint);
+            char *requested_entrypoint_copy = SDL_strdup(entrypoint != NULL ? entrypoint : "");
+
+            if (source_copy != NULL && entrypoint_copy != NULL && requested_entrypoint_copy != NULL) {
+                if (slot->used) {
+                    SDL_ShaderCross_INTERNAL_ReleaseCacheEntry(slot);
+                }
+                slot->used = true;
+                slot->backend = backend;
+                slot->shadermodel = shadermodel;
+                slot->shader_stage = shader_stage;
+                slot->input_crc = input_crc;
+                slot->options_crc = options_crc;
+                slot->entrypoint = requested_entrypoint_copy;
+                slot->translated_source = source_copy;
+                slot->cleansed_entrypoint = entrypoint_copy;
+                transpile_cache_next = (transpile_cache_next + 1) % SDL_SHADERCROSS_TRANSPILE_CACHE_ENTRIES;
+            } else {
+                SDL_free(source_copy);
+                SDL_free(entrypoint_copy);
+                SDL_free(requested_entrypoint_copy);
+            }
+        }
+
+        SDL_UnlockMutex(transpile_cache_mutex);
+    }
+
+    return transpileContext;
+}
+
 size_t SDL_ShaderCross_INTERNAL_GetIOVarsStringLength(
     spvc_reflected_resource* reflected_resources,
     size_t num_vars)
@@ -2208,7 +2514,7 @@ static void *SDL_ShaderCross_INTERNAL_CompileFromSPIRV(
         return NULL;
     }
 
-    SPIRVTranspileContext *transpileContext = SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
+    SPIRVTranspileContext *transpileContext = SDL_ShaderCross_INTERNAL_TranspileFromSPIRVCached(
         backend,
         shadermodel,
         info->shader_stage,
@@ -2349,7 +2655,7 @@ void *SDL_ShaderCross_TranspileMSLFromSPIRV(
         return NULL;
     }
 
-    SPIRVTranspileContext *context = SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
+    SPIRVTranspileContext *context = SDL_ShaderCross_INTERNAL_TranspileFromSPIRVCached(
         SPVC_BACKEND_MSL,
         0,
         info->shader_stage,
@@ -2379,7 +2685,7 @@ void *SDL_ShaderCross_TranspileHLSLFromSPIRV(
         return NULL;
     }
 
-    SPIRVTranspileContext *context = SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
+    SPIRVTranspileContext *context = SDL_ShaderCross_INTERNAL_TranspileFromSPIRVCached(
         SPVC_BACKEND_HLSL,
         SDL_GetBooleanProperty(info->props, SDL_SHADERCROSS_PROP_SPIRV_PSSL_COMPATIBILITY_BOOLEAN, false) ? 50 : 60,
         info->shader_stage,
@@ -2410,7 +2716,7 @@ void *SDL_ShaderCross_CompileDXBCFromSPIRV(
         return NULL;
     }
 
-    SPIRVTranspileContext *context = SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
+    SPIRVTranspileContext *context = SDL_ShaderCross_INTERNAL_TranspileFromSPIRVCached(
         SPVC_BACKEND_HLSL,
         51,
         info->shader_stage,
@@ -2454,7 +2760,7 @@ void *SDL_ShaderCross_CompileDXILFromSPIRV(
         return NULL;
     }
 
-    SPIRVTranspileContext *context = SDL_ShaderCross_INTERNAL_TranspileFromSPIRV(
+    SPIRVTranspileContext *context = SDL_ShaderCross_INTERNAL_TranspileFromSPIRVCached(
         SPVC_BACKEND_HLSL,
         60,
         info->shader_stage,
@@ -2650,6 +2956,11 @@ bool SDL_ShaderCross_Init(void)
         }
     }
 
+    SDL_ShaderCross_INTERNAL_ClearTranspileCache();
+    if (transpile_cache_mutex == NULL) {
+        transpile_cache_mutex = SDL_CreateMutex();
+    }
+
     return true;
 }
 
@@ -2660,6 +2971,14 @@ void SDL_ShaderCross_Quit(void)
         d3dcompiler_dll = NULL;
 
         SDL_D3DCompile = NULL;
+    }
+
+    if (transpile_cache_mutex != NULL) {
+        SDL_LockMutex(transpile_cache_mutex);
+        SDL_ShaderCross_INTERNAL_ClearTranspileCache();
+        SDL_UnlockMutex(transpile_cache_mutex);
+        SDL_DestroyMutex(transpile_cache_mutex);
+        transpile_cache_mutex = NULL;
     }
 }
 
