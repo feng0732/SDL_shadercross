@@ -4,6 +4,9 @@
 
 #include "shaders/hinc/simple.vert.hlsl.h"
 
+/* Matrix row/column-major conversion test suite (see test_matrix_layout.c). */
+extern SDLTest_TestSuiteReference *shadercrossGetMatrixTestSuite(void);
+
 static int SDLCALL shadercross_testInitQuit(void *args)
 {
     SDL_GPUShaderFormat hlsl_formats;
@@ -377,6 +380,7 @@ static SDLTest_TestSuiteReference shadercrossTestSuite = {
 
 static SDLTest_TestSuiteReference *testSuites[] = {
     &shadercrossTestSuite,
+    NULL,
     NULL
 };
 
@@ -392,6 +396,9 @@ int main(int argc, char *argv[])
     if (!state) {
         return 1;
     }
+
+    /* Register the matrix row/column-major conversion suite. */
+    testSuites[1] = shadercrossGetMatrixTestSuite();
 
     runner = SDLTest_CreateTestSuiteRunner(state, testSuites);
 

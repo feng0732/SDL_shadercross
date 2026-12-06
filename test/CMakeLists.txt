@@ -2,6 +2,10 @@ enable_testing()
 
 set(shader_sources
     "shaders/simple.vert.hlsl"
+    "shaders/matrix_layout.vert.hlsl"
+    "shaders/matrix_transpose.vert.hlsl"
+    "shaders/matrix_values.vert.hlsl"
+    "shaders/matrix_scalar_vector.vert.hlsl"
 )
 
 find_package(Python3 COMPONENTS Interpreter)
@@ -25,6 +29,7 @@ find_package(SDL3 REQUIRED COMPONENTS SDL3_test)
 
 add_executable(testshadercross
     main.c
+    test_matrix_layout.c
     ${includeable_shader_sources}
 )
 sdl_add_warning_options(testshadercross)
