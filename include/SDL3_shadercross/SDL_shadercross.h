@@ -133,6 +133,174 @@ typedef struct SDL_ShaderCross_HLSL_Info
 } SDL_ShaderCross_HLSL_Info;
 
 /**
+ * \name Push constant layout
+ *
+ * Push constants are a single contiguous block of shader variables that each
+ * target backend places inside a backend-specific interface range. The backends
+ * have different alignment boundaries and maximum range sizes:
+ *
+ * - Vulkan (SPIR-V): `VkPushConstantRange` offset and size must be multiples
+ *   of 4 bytes, and the guaranteed minimum `maxPushConstantsSize` is 128.
+ * - Metal (MSL): the block is lowered to a `constant` buffer struct laid out
+ *   with Metal/SIMD alignment, with 16-byte boundaries for `float4`/matrix
+ *   members.
+ * - HLSL (DXBC/DXIL): the block is emitted as a cbuffer packed into 16-byte
+ *   register rows (`packoffset`), with a 4096-register (64 KiB) constant
+ *   buffer limit.
+ *
+ * The functions below calculate member offsets and the covering interface
+ * range according to these rules. The range always covers every valid member
+ * and never exceeds the selected backend's limit; a layout that cannot be
+ * represented is reported as a diagnostic result instead of being silently
+ * truncated.
+ */
+/*@{*/
+
+typedef enum SDL_ShaderCross_PushConstantBackend
+{
+    SDL_SHADERCROSS_PUSHCONSTANT_BACKEND_VULKAN = 0, /**< SPIR-V consumed by Vulkan. */
+    SDL_SHADERCROSS_PUSHCONSTANT_BACKEND_METAL = 1,  /**< MSL consumed by Metal. */
+    SDL_SHADERCROSS_PUSHCONSTANT_BACKEND_HLSL = 2    /**< HLSL consumed by DXBC/DXIL. */
+} SDL_ShaderCross_PushConstantBackend;
+
+typedef enum SDL_ShaderCross_PushConstantLayoutStatus
+{
+    SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_OK = 0,             /**< The layout was calculated and fits the backend. */
+    SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_INVALID_PARAMETER, /**< A parameter was invalid (NULL members, unknown backend, ...). */
+    SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_UNSUPPORTED_MEMBER, /**< A member type cannot be represented for the backend. */
+    SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_TOO_LARGE,          /**< The layout exceeds the backend's maximum range size. */
+    SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_OVERFLOW            /**< A size or offset calculation overflowed. */
+} SDL_ShaderCross_PushConstantLayoutStatus;
+
+/** The conservative Vulkan push constant range limit (the Vulkan 1.0 minimum guaranteed maxPushConstantsSize). */
+#define SDL_SHADERCROSS_PUSHCONSTANT_VULKAN_MAX_SIZE 128u
+/** The conservative small-constant limit enforced for the Metal constant-block interface. */
+#define SDL_SHADERCROSS_PUSHCONSTANT_METAL_MAX_SIZE 4096u
+/** The HLSL cbuffer limit: 4096 16-byte constant registers = 65536 bytes. */
+#define SDL_SHADERCROSS_PUSHCONSTANT_HLSL_MAX_SIZE 65536u
+
+/** Capacity of the diagnostic message embedded in a layout result, including the NUL terminator. */
+#define SDL_SHADERCROSS_PUSHCONSTANT_ERROR_CAPACITY 256u
+
+/**
+ * Description of one member of a push constant block.
+ *
+ * Set \c size and \c alignment to 0 to derive them from \c element_size,
+ * \c vector_size and \c columns using the selected backend's layout rules.
+ * When an explicit size or alignment is supplied it is used as-is.
+ */
+typedef struct SDL_ShaderCross_PushConstantMember
+{
+    const char *name;     /**< Optional UTF-8 member name. May be NULL. */
+    Uint32 element_size;  /**< Size in bytes of one scalar component (typically 1, 2, 4 or 8). */
+    Uint32 vector_size;   /**< Number of components per vector (1 for scalars, 2 through 4). */
+    Uint32 columns;       /**< Number of vector columns for a matrix (1 for non-matrix members, 2 through 4). */
+    Uint32 size;          /**< Explicit member size in bytes, or 0 to derive it. */
+    Uint32 alignment;     /**< Explicit member alignment in bytes (must be a power of two), or 0 to derive it. */
+} SDL_ShaderCross_PushConstantMember;
+
+/** The laid-out position of one push constant member. */
+typedef struct SDL_ShaderCross_PushConstantMemberLayout
+{
+    const char *name;     /**< Member name. Borrowed from the input descriptor for SDL_ShaderCross_CalculatePushConstantLayout(); owned by the result for SDL_ShaderCross_ReflectPushConstantLayoutFromSPIRV(). */
+    Uint32 offset;        /**< Byte offset of the member within the push constant block. */
+    Uint32 size;          /**< Member size in bytes. */
+    Uint32 alignment;     /**< Alignment used when placing the member. */
+} SDL_ShaderCross_PushConstantMemberLayout;
+
+/**
+ * The calculated push constant layout for one target backend.
+ *
+ * On failure (\c status != SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_OK) the result
+ * is still populated with the partial layout and a human-readable diagnostic
+ * in \c error so that callers can report exactly why conversion failed.
+ *
+ * Results returned by SDL_ShaderCross_CalculatePushConstantLayout() and
+ * SDL_ShaderCross_ReflectPushConstantLayoutFromSPIRV() must be freed with
+ * SDL_ShaderCross_FreePushConstantLayout().
+ */
+typedef struct SDL_ShaderCross_PushConstantLayout
+{
+    SDL_ShaderCross_PushConstantBackend backend;          /**< The backend rules used for this calculation. */
+    SDL_ShaderCross_PushConstantLayoutStatus status;     /**< The result status. */
+    char error[SDL_SHADERCROSS_PUSHCONSTANT_ERROR_CAPACITY]; /**< NUL-terminated diagnostic message; empty when status is OK. */
+    Uint32 range_offset;                                  /**< Start offset of the generated interface range (0 for a single block). */
+    Uint32 range_size;                                    /**< Range size in bytes, covering every member and rounded to the backend boundary. */
+    Uint32 range_alignment;                               /**< Boundary granularity in bytes that range_size is aligned to. */
+    Uint32 max_size;                                      /**< Backend maximum range size in bytes enforced by the calculation. */
+    Uint32 num_members;                                   /**< Number of entries in \c members. */
+    SDL_ShaderCross_PushConstantMemberLayout *members;    /**< Laid-out members in declaration order. */
+} SDL_ShaderCross_PushConstantLayout;
+
+/**
+ * Get the maximum push constant range size, in bytes, enforced for a backend.
+ *
+ * \param backend the target backend.
+ * \returns the backend limit, or 0 if \p backend is not a valid
+ *          SDL_ShaderCross_PushConstantBackend.
+ */
+extern SDL_DECLSPEC Uint32 SDLCALL SDL_ShaderCross_GetPushConstantMaxSize(
+    SDL_ShaderCross_PushConstantBackend backend);
+
+/**
+ * Calculate the push constant layout for an explicit member list using the
+ * target backend's alignment boundaries and size limits.
+ *
+ * Boundary members (for example a `float4` or matrix following scalar members)
+ * are placed at the backend-correct aligned offset, and the returned range
+ * size covers the full span of valid members. If the block does not fit the
+ * backend limit the returned result has status
+ * SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_TOO_LARGE and a diagnostic message, but
+ * still contains the computed layout.
+ *
+ * The member names in the result borrow the name pointers from \p members;
+ * the input array and its name strings must remain valid while the result is
+ * used. Free the result with SDL_ShaderCross_FreePushConstantLayout().
+ *
+ * \param backend the target backend rules to apply.
+ * \param members array of member descriptions, in declaration order.
+ * \param num_members the number of entries in \p members.
+ * \returns a heap-allocated layout result, or NULL only on allocation failure.
+ */
+extern SDL_DECLSPEC SDL_ShaderCross_PushConstantLayout * SDLCALL
+SDL_ShaderCross_CalculatePushConstantLayout(
+    SDL_ShaderCross_PushConstantBackend backend,
+    const SDL_ShaderCross_PushConstantMember *members,
+    Uint32 num_members);
+
+/**
+ * Free a push constant layout result returned by
+ * SDL_ShaderCross_CalculatePushConstantLayout() or
+ * SDL_ShaderCross_ReflectPushConstantLayoutFromSPIRV().
+ *
+ * \param layout the layout result to free, or NULL (a no-op).
+ */
+extern SDL_DECLSPEC void SDLCALL SDL_ShaderCross_FreePushConstantLayout(
+    SDL_ShaderCross_PushConstantLayout *layout);
+
+/**
+ * Reflect the push constant block in SPIR-V bytecode and calculate its layout
+ * for the requested target backend.
+ *
+ * Unlike a bare transpilation failure, an unsupported member type or a range
+ * that exceeds the backend limit is returned as a layout result with a
+ * non-OK status and a descriptive \c error message, preserving a diagnosable
+ * failure result. The member names are copied into the result and owned by it.
+ *
+ * \param bytecode the SPIR-V bytecode.
+ * \param bytecode_size the length of the SPIR-V bytecode in bytes.
+ * \param backend the target backend rules to apply.
+ * \returns a heap-allocated layout result, or NULL on allocation or invalid
+ *          parameter.
+ */
+extern SDL_DECLSPEC SDL_ShaderCross_PushConstantLayout * SDLCALL
+SDL_ShaderCross_ReflectPushConstantLayoutFromSPIRV(
+    const Uint8 *bytecode,
+    size_t bytecode_size,
+    SDL_ShaderCross_PushConstantBackend backend);
+/*@}*/
+
+/**
  * Initializes SDL_shadercross
  *
  * \threadsafety This should only be called once, from a single thread.

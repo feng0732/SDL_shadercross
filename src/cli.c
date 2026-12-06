@@ -58,6 +58,112 @@ void print_help(void)
     SDL_Log("  %-*s %s", column_width, "-p | --pssl", "Generate PSSL-compatible shader. Destination format should be HLSL.");
 }
 
+static const char *pushconstant_status_to_string(SDL_ShaderCross_PushConstantLayoutStatus status)
+{
+    switch (status) {
+        case SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_OK: return "ok";
+        case SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_INVALID_PARAMETER: return "invalid_parameter";
+        case SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_UNSUPPORTED_MEMBER: return "unsupported_member";
+        case SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_TOO_LARGE: return "too_large";
+        case SDL_SHADERCROSS_PUSHCONSTANT_LAYOUT_OVERFLOW: return "overflow";
+    }
+    return "unknown";
+}
+
+/* Write a JSON-escaped string including the surrounding quotes. */
+static void write_json_string(SDL_IOStream *outputIO, const char *value)
+{
+    const unsigned char *p;
+    if (value == NULL) {
+        SDL_IOprintf(outputIO, "null");
+        return;
+    }
+    SDL_IOprintf(outputIO, "\"");
+    for (p = (const unsigned char *)value; *p != '\0'; p += 1) {
+        switch (*p) {
+        case '"': SDL_IOprintf(outputIO, "\\\""); break;
+        case '\\': SDL_IOprintf(outputIO, "\\\\"); break;
+        case '\b': SDL_IOprintf(outputIO, "\\b"); break;
+        case '\f': SDL_IOprintf(outputIO, "\\f"); break;
+        case '\n': SDL_IOprintf(outputIO, "\\n"); break;
+        case '\r': SDL_IOprintf(outputIO, "\\r"); break;
+        case '\t': SDL_IOprintf(outputIO, "\\t"); break;
+        default:
+            if (*p < 0x20) {
+                SDL_IOprintf(outputIO, "\\u%04x", (unsigned)*p);
+            } else {
+                SDL_WriteIO(outputIO, p, 1);
+            }
+            break;
+        }
+    }
+    SDL_IOprintf(outputIO, "\"");
+}
+
+static void write_pushconstant_backend_json(SDL_IOStream *outputIO,
+                                            const Uint8 *spirv,
+                                            size_t spirv_size,
+                                            SDL_ShaderCross_PushConstantBackend backend,
+                                            const char *backend_name,
+                                            bool *first_backend)
+{
+    SDL_ShaderCross_PushConstantLayout *layout =
+        SDL_ShaderCross_ReflectPushConstantLayoutFromSPIRV(spirv, spirv_size, backend);
+
+    if (!*first_backend) {
+        SDL_IOprintf(outputIO, ", ");
+    }
+    *first_backend = false;
+
+    SDL_IOprintf(outputIO, "\"%s\": { \"status\": ", backend_name);
+    if (layout != NULL) {
+        SDL_IOprintf(outputIO, "\"%s\", \"error\": ", pushconstant_status_to_string(layout->status));
+        write_json_string(outputIO, layout->error);
+        SDL_IOprintf(outputIO,
+            ", \"offset\": %u, \"size\": %u, \"alignment\": %u, \"max_size\": %u, \"members\": [",
+            layout->range_offset, layout->range_size, layout->range_alignment, layout->max_size);
+        for (Uint32 i = 0; i < layout->num_members; i += 1) {
+            const SDL_ShaderCross_PushConstantMemberLayout *member = &layout->members[i];
+            SDL_IOprintf(outputIO, "%s{ \"name\": ", i != 0 ? ", " : "");
+            write_json_string(outputIO, member->name);
+            SDL_IOprintf(outputIO, ", \"offset\": %u, \"size\": %u, \"alignment\": %u }",
+                member->offset, member->size, member->alignment);
+        }
+        SDL_IOprintf(outputIO, "] }");
+        SDL_ShaderCross_FreePushConstantLayout(layout);
+    } else {
+        SDL_IOprintf(outputIO, "\"status\": \"failed\", \"error\": ");
+        write_json_string(outputIO, SDL_GetError());
+        SDL_IOprintf(outputIO, ", \"offset\": 0, \"size\": 0, \"alignment\": 0, \"max_size\": 0, \"members\": [] }");
+        SDL_ClearError();
+    }
+}
+
+/* Append the per-backend push constant interface ranges to a reflection JSON
+   document. The caller has already printed the other fields and has not yet
+   printed the closing brace. */
+static void write_pushconstant_json(SDL_IOStream *outputIO, const Uint8 *spirv, size_t spirv_size)
+{
+    bool first_backend = true;
+    bool present = false;
+    SDL_ShaderCross_PushConstantLayout *vulkan =
+        SDL_ShaderCross_ReflectPushConstantLayoutFromSPIRV(
+            spirv, spirv_size, SDL_SHADERCROSS_PUSHCONSTANT_BACKEND_VULKAN);
+    if (vulkan != NULL) {
+        present = (vulkan->num_members > 0);
+        SDL_ShaderCross_FreePushConstantLayout(vulkan);
+    }
+
+    SDL_IOprintf(outputIO, ", \"push_constant\": { \"present\": %s, \"backends\": {", present ? "true" : "false");
+    write_pushconstant_backend_json(outputIO, spirv, spirv_size,
+        SDL_SHADERCROSS_PUSHCONSTANT_BACKEND_VULKAN, "vulkan", &first_backend);
+    write_pushconstant_backend_json(outputIO, spirv, spirv_size,
+        SDL_SHADERCROSS_PUSHCONSTANT_BACKEND_METAL, "metal", &first_backend);
+    write_pushconstant_backend_json(outputIO, spirv, spirv_size,
+        SDL_SHADERCROSS_PUSHCONSTANT_BACKEND_HLSL, "hlsl", &first_backend);
+    SDL_IOprintf(outputIO, "} }");
+}
+
 static const char* io_var_type_to_string(SDL_ShaderCross_IOVarType io_var_type, Uint32 vector_size)
 {
     switch (io_var_type) {
@@ -168,7 +274,8 @@ static const char* io_var_type_to_string(SDL_ShaderCross_IOVarType io_var_type, 
     return "unknown";
 }
 
-void write_graphics_reflect_json(SDL_IOStream *outputIO, SDL_ShaderCross_GraphicsShaderMetadata *info)
+void write_graphics_reflect_json(SDL_IOStream *outputIO, SDL_ShaderCross_GraphicsShaderMetadata *info,
+                                const Uint8 *spirv, size_t spirv_size)
 {
     SDL_IOprintf(
         outputIO,
@@ -201,14 +308,21 @@ void write_graphics_reflect_json(SDL_IOStream *outputIO, SDL_ShaderCross_Graphic
             i + 1 < info->num_outputs ? ", " : ""
         );
     }
-    SDL_IOprintf(outputIO, "] }\n");
+    SDL_IOprintf(outputIO, "]");
+
+    if (spirv != NULL && spirv_size != 0) {
+        write_pushconstant_json(outputIO, spirv, spirv_size);
+    }
+
+    SDL_IOprintf(outputIO, " }\n");
 }
 
-void write_compute_reflect_json(SDL_IOStream *outputIO, SDL_ShaderCross_ComputePipelineMetadata *info)
+void write_compute_reflect_json(SDL_IOStream *outputIO, SDL_ShaderCross_ComputePipelineMetadata *info,
+                               const Uint8 *spirv, size_t spirv_size)
 {
     SDL_IOprintf(
         outputIO,
-        "{ \"samplers\": %u, \"readonly_storage_textures\": %u, \"readonly_storage_buffers\": %u, \"readwrite_storage_textures\": %u, \"readwrite_storage_buffers\": %u, \"uniform_buffers\": %u, \"threadcount_x\": %u, \"threadcount_y\": %u, \"threadcount_z\": %u }\n",
+        "{ \"samplers\": %u, \"readonly_storage_textures\": %u, \"readonly_storage_buffers\": %u, \"readwrite_storage_textures\": %u, \"readwrite_storage_buffers\": %u, \"uniform_buffers\": %u, \"threadcount_x\": %u, \"threadcount_y\": %u, \"threadcount_z\": %u",
         info->num_samplers,
         info->num_readonly_storage_textures,
         info->num_readonly_storage_buffers,
@@ -219,6 +333,12 @@ void write_compute_reflect_json(SDL_IOStream *outputIO, SDL_ShaderCross_ComputeP
         info->threadcount_y,
         info->threadcount_z
     );
+
+    if (spirv != NULL && spirv_size != 0) {
+        write_pushconstant_json(outputIO, spirv, spirv_size);
+    }
+
+    SDL_IOprintf(outputIO, " }\n");
 }
 
 int main(int argc, char *argv[])
@@ -575,7 +695,7 @@ int main(int argc, char *argv[])
                         fileSize,
                         0);
                     if (info) {
-                        write_compute_reflect_json(outputIO, info);
+                        write_compute_reflect_json(outputIO, info, (const Uint8 *)fileData, fileSize);
                         SDL_free(info);
                     } else {
                         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Failed to reflect SPIRV: %s", SDL_GetError());
@@ -587,7 +707,7 @@ int main(int argc, char *argv[])
                         fileSize,
                         0);
                     if (info) {
-                        write_graphics_reflect_json(outputIO, info);
+                        write_graphics_reflect_json(outputIO, info, (const Uint8 *)fileData, fileSize);
                         SDL_free(info);
                     } else {
                         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Failed to reflect SPIRV: %s", SDL_GetError());
@@ -769,29 +889,29 @@ int main(int argc, char *argv[])
                         spirv,
                         bytecodeSize,
                         0);
-                    SDL_free(spirv);
 
                     if (info) {
-                        write_compute_reflect_json(outputIO, info);
+                        write_compute_reflect_json(outputIO, info, (const Uint8 *)spirv, bytecodeSize);
                         SDL_free(info);
                     } else {
                         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Failed to reflect SPIRV: %s", SDL_GetError());
                         result = 1;
                     }
+                    SDL_free(spirv);
                 } else {
                     SDL_ShaderCross_GraphicsShaderMetadata *info = SDL_ShaderCross_ReflectGraphicsSPIRV(
                         spirv,
                         bytecodeSize,
                         0);
-                    SDL_free(spirv);
 
                     if (info) {
-                        write_graphics_reflect_json(outputIO, info);
+                        write_graphics_reflect_json(outputIO, info, (const Uint8 *)spirv, bytecodeSize);
                         SDL_free(info);
                     } else {
                         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Failed to reflect SPIRV: %s", SDL_GetError());
                         result = 1;
                     }
+                    SDL_free(spirv);
                 }
 
                 break;

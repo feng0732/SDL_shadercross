@@ -55,3 +55,15 @@ endif()
 if(SDLSHADERCROSS_TESTS_TRACKMEM)
     set_property(TEST testshadercross PROPERTY FAIL_REGULAR_EXPRESSION "Total: [0-9]+\\.[0-9]+ Kb in [1-9][0-9]* allocations")
 endif()
+
+# Push constant layout calculation tests (pure layout rules + SPIR-V reflection)
+add_executable(testpushconstant
+    pushconstant_test.c
+)
+sdl_add_warning_options(testpushconstant)
+target_link_libraries(testpushconstant PRIVATE SDL3_shadercross::SDL3_shadercross SDL3::SDL3)
+add_test(NAME testpushconstant COMMAND testpushconstant)
+set_property(TEST testpushconstant PROPERTY TIMEOUT 60)
+if(UNIX AND NOT APPLE)
+    set_property(TEST testpushconstant APPEND PROPERTY ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:${SDL3_shadercross_BINARY_DIR}")
+endif()

@@ -28,6 +28,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\SDL_shadercross.c" />
+    <ClCompile Include="..\src\SDL_shadercross_pushconstant.c" />
     <ClCompile Include="..\external\SPIRV-Cross\spirv_cfg.cpp" />
     <ClCompile Include="..\external\SPIRV-Cross\spirv_cross.cpp" />
     <ClCompile Include="..\external\SPIRV-Cross\spirv_cross_c.cpp" />

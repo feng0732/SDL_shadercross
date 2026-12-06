@@ -171,6 +171,7 @@ set(SOURCE_FILES
 	include/SDL3_shadercross/SDL_shadercross.h
 	# Source Files
 	src/SDL_shadercross.c
+	src/SDL_shadercross_pushconstant.c
 )
 
 set(SDL3_shadercross_targets)
